@@ -298,7 +298,7 @@ def build_kernel(out):
         if config.get(name, "n") != value
     ]
     if dropped:
-        log(f"warning: the kernel configuration lacks {', '.join(dropped)}")
+        raise Failure(f"Kconfig does not accept {', '.join(dropped)} (see guest/linux.config)")
     run(*make, f"-j{os.cpu_count()}", "bzImage", env=env)
     shutil.copyfile(build / "arch/x86/boot/bzImage", out / "vmlinuz")
     return ["vmlinuz"], {}
