@@ -261,7 +261,7 @@ def config_settings(path):
 
 
 def build_kernel(out):
-    """Builds vmlinuz: linux.config on top of tinyconfig (out of tree)."""
+    """Builds vmlinuz: linux.config on top of alldefconfig (out of tree)."""
     pin = load_toml(GUEST / "kernel.toml")
     version = pin["version"]
     tarball = cached(pin)
@@ -279,7 +279,7 @@ def build_kernel(out):
     build.mkdir(exist_ok=True)
     make = ["make", "-C", source, f"O={build}"]
     env = dict(os.environ, KBUILD_BUILD_USER="midgard", KBUILD_BUILD_HOST="midgard")
-    run(*make, "tinyconfig", env=env, stdout=subprocess.DEVNULL)
+    run(*make, "alldefconfig", env=env, stdout=subprocess.DEVNULL)
     run(
         source / "scripts/kconfig/merge_config.sh",
         "-m",
@@ -298,7 +298,7 @@ def build_kernel(out):
         if config.get(name, "n") != value
     ]
     if dropped:
-        log(f"warning: the kernel configuration lacks {', '.join(dropped)}")
+        raise Failure(f"Kconfig does not accept {', '.join(dropped)} (see guest/linux.config)")
     run(*make, f"-j{os.cpu_count()}", "bzImage", env=env)
     shutil.copyfile(build / "arch/x86/boot/bzImage", out / "vmlinuz")
     return ["vmlinuz"], {}
