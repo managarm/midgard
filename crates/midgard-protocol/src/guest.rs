@@ -207,6 +207,9 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// The working directory.
     pub cwd: String,
+    /// Whether the command runs through a POSIX login shell, whose profile sets up the
+    /// command's environment (else the helper executes it as it is).
+    pub login_shell: bool,
 }
 
 /// The file descriptor with the [`Launch`] request.

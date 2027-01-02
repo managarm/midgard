@@ -232,6 +232,7 @@ fn wrapped(wrapper: &[String], exec: &Exec, user: &User, cwd: &str) -> Result<Pr
         argv: exec.argv.clone(),
         env: exec.env.clone(),
         cwd: cwd.into(),
+        login_shell: true,
     };
     let fd3 = request(&launch)?;
     let mut env = vec![("PATH".to_string(), PATH.to_string())];
@@ -269,9 +270,9 @@ fn request(launch: &Launch) -> Result<OwnedFd, Error> {
 }
 
 /// `midgard-helper` as the wrapper's helper (in the user's session): runs the command of
-/// the request in [`LAUNCH_FD`]. Commands run through a POSIX login shell, such that the
-/// profile (/etc/profile and ~/.profile) sets up the session's environment, as on a
-/// login; the client's variables take precedence over the profile's.
+/// the request in [`LAUNCH_FD`]. With [`Launch::login_shell`], commands run through a POSIX
+/// login shell, such that the profile (/etc/profile and ~/.profile) sets up the session's
+/// environment, as on a login; the client's variables take precedence over the profile's.
 pub fn helper() -> Result<(), String> {
     // SAFETY: The agent passes the request in this file descriptor, which we own now.
     let mut file = unsafe { File::from_raw_fd(LAUNCH_FD) };
@@ -285,6 +286,10 @@ pub fn helper() -> Result<(), String> {
     let mut command = if launch.argv.is_empty() {
         let mut command = std::process::Command::new(&shell);
         command.arg0(login_name(&shell));
+        command
+    } else if !launch.login_shell {
+        let mut command = std::process::Command::new(&launch.argv[0]);
+        command.args(&launch.argv[1..]);
         command
     } else {
         let mut command = std::process::Command::new("/bin/sh");

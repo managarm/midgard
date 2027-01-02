@@ -336,6 +336,7 @@ mod tests {
             argv: vec!["ls".into()],
             env: vec![("A".into(), "b".into())],
             cwd: "/home/alice".into(),
+            login_shell: true,
         };
         let mut buffer = Vec::new();
         write_message(&mut buffer, &launch).unwrap();
