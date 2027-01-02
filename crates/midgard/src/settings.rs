@@ -38,9 +38,9 @@
 //! # services. Instance files need a user for it; a template's user is the default.
 //! user-setup = ["/etc/midgard/user-setup"]
 //! # How the agent runs the commands of sessions: "direct" (default: the agent runs
-//! # them itself), "systemd" (as transient services of the user's systemd instance) or
-//! # "wrapper" (through the command `wrapper`, which runs `{helper}` in a session of
-//! # `{user}`).
+//! # them itself), "systemd" (as transient services of the user's systemd instance, in a
+//! # logind session that `runuser -l` opens) or "wrapper" (through the command `wrapper`,
+//! # which runs `{helper}` in a session of `{user}`).
 //! launcher = "wrapper"
 //! wrapper = ["runuser", "-l", "{user}", "-s", "{helper}"]
 //! # Who starts the Wayland display for the guest's Wayland clients (with midgard's

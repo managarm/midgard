@@ -1,7 +1,7 @@
 //! How sessions run their commands as their users (see [`Launcher`]): the agent runs
-//! them itself, systemd runs them in the user's systemd instance, or a command of the
-//! guest (the wrapper) opens a session for the user and runs us in it as the helper (see
-//! [`helper`]), which runs the command.
+//! them itself, or a command of the guest (the wrapper) opens a session for the user and
+//! runs us in it as the helper (see [`helper`]), which runs the command, or has systemd run
+//! it in the user's systemd instance.
 
 use std::fs::File;
 use std::io::Write;
@@ -188,8 +188,23 @@ fn direct(exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
 /// Numbers the systemd units of sessions.
 static NEXT_UNIT: AtomicU64 = AtomicU64::new(1);
 
+/// The wrapper of [`Launcher::Systemd`]. (`runuser -l` uses the PAM service that opens a
+/// logind session. With a command, which the helper gets as -c, it does not print what PAM
+/// modules say, e.g., the message of the day, to the command's output; unlike -c,
+/// --session-command keeps the terminal.)
+const SYSTEMD_WRAPPER: [&str; 6] = [
+    "runuser",
+    "-l",
+    "{user}",
+    "-s",
+    "{helper}",
+    "--session-command=exec",
+];
+
 /// [`Launcher::Systemd`]: `systemd-run --user` runs the command as a transient service
-/// of the user's systemd instance (with the instance's environment).
+/// of the user's systemd instance (with the instance's environment). It runs in a logind
+/// session of the user, as on a login: logind starts the instance for the session and
+/// keeps it running at least until the user's last session ends.
 fn systemd(exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
     let unit = format!(
         "midgard-session-{}.service",
@@ -198,7 +213,7 @@ fn systemd(exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
     let path =
         process::resolve("systemd-run", PATH).ok_or_else(|| command_not_found("systemd-run"))?;
     let mut argv: Vec<String> = [
-        "systemd-run",
+        path.as_str(),
         "--user",
         "--quiet",
         "--wait",
@@ -230,23 +245,53 @@ fn systemd(exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
     // systemctl and systemd-run find the user's instance through XDG_RUNTIME_DIR.
     let mut env = user_environment(exec, user);
     env.push(("XDG_RUNTIME_DIR".into(), format!("/run/user/{}", user.uid)));
-    let mut command = Command::new(path, argv, flatten(env));
-    command.credentials = credentials(user);
-    let signals = Signals::Unit {
-        unit,
-        env: command.env.clone(),
-        credentials: command.credentials.clone(),
+    let launch = Launch {
+        argv,
+        env: env.clone(),
+        cwd: "/".into(),
+        login_shell: false,
     };
+    let wrapper = SYSTEMD_WRAPPER.map(String::from);
+    let (mut command, fd3) = run_helper(&wrapper, &launch, exec, user)?;
+    // pam_systemd gives sessions without a display or a terminal a class of background
+    // sessions, for some of which logind does not start the user's instance.
+    command.env.push("XDG_SESSION_CLASS=user".into());
     Ok(Prepared {
         command,
-        signals,
-        _fd3: None,
+        signals: Signals::Unit {
+            unit,
+            env: flatten(env),
+            credentials: credentials(user),
+        },
+        _fd3: Some(fd3),
     })
 }
 
 /// [`Launcher::Wrapper`]: the wrapper runs the helper in a session of the user, which
 /// gets the command from us (see [`Launch`]).
 fn wrapped(wrapper: &[String], exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
+    let launch = Launch {
+        argv: exec.argv.clone(),
+        env: exec.env.clone(),
+        cwd: cwd.into(),
+        login_shell: true,
+    };
+    let (command, fd3) = run_helper(wrapper, &launch, exec, user)?;
+    Ok(Prepared {
+        command,
+        signals: Signals::Group,
+        _fd3: Some(fd3),
+    })
+}
+
+/// The command that runs the helper through `wrapper` (see [`Launcher::Wrapper`]), which
+/// gets `launch` in the returned file (see [`Prepared`]).
+fn run_helper(
+    wrapper: &[String],
+    launch: &Launch,
+    exec: &Exec,
+    user: &User,
+) -> Result<(Command, OwnedFd), Error> {
     let argv: Vec<String> = wrapper
         .iter()
         .map(|arg| {
@@ -258,24 +303,14 @@ fn wrapped(wrapper: &[String], exec: &Exec, user: &User, cwd: &str) -> Result<Pr
         .first()
         .ok_or_else(|| Error::Message("the wrapper is empty".into()))?;
     let path = process::resolve(program, PATH).ok_or_else(|| command_not_found(program))?;
-    let launch = Launch {
-        argv: exec.argv.clone(),
-        env: exec.env.clone(),
-        cwd: cwd.into(),
-        login_shell: true,
-    };
-    let fd3 = request(&launch)?;
+    let fd3 = request(launch)?;
     let mut env = vec![("PATH".to_string(), PATH.to_string())];
     if exec.tty.is_some() {
         env.push(("TERM".into(), "linux".into()));
     }
     let mut command = Command::new(path, argv, flatten(env));
     command.fd3 = Some(fd3.as_raw_fd());
-    Ok(Prepared {
-        command,
-        signals: Signals::Group,
-        _fd3: Some(fd3),
-    })
+    Ok((command, fd3))
 }
 
 /// A file with the request for the helper (a memfd, which needs no reader while we
