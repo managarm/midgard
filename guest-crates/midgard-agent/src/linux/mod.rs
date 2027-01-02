@@ -99,8 +99,13 @@ enum AgentMode {
 /// What the guest runs to reach midgard's guest agent (as /run/midgard/midgard-helper).
 /// Templates rely on these modes: they must keep working as they are.
 #[derive(Debug, Parser)]
-#[command(name = "midgard-helper")]
+#[command(name = "midgard-helper", args_conflicts_with_subcommands = true)]
 struct Helper {
+    /// What a wrapper that runs a command in the user's login shell passes to the shell,
+    /// i.e., to us (e.g., runuser --session-command=exec): the same as the mode `exec`
+    #[arg(short = 'c', hide = true, value_parser = ["exec"])]
+    command: Option<String>,
+
     /// Without a mode, it runs as `exec` (a wrapper runs it as the user's login shell,
     /// i.e., without arguments).
     #[command(subcommand)]
@@ -283,6 +288,12 @@ mod tests {
             helper(&["midgard-helper", "exec"]),
             Ok(Some(HelperMode::Exec))
         ));
+        assert!(matches!(
+            helper(&["-midgard-helper", "-c", "exec"]),
+            Ok(None)
+        ));
+        assert!(helper(&["-midgard-helper", "-c", "ready"]).is_err());
+        assert!(helper(&["-midgard-helper", "-c", "exec", "ready"]).is_err());
         assert!(matches!(
             helper(&["midgard-helper", "ready"]),
             Ok(Some(HelperMode::Ready))
