@@ -8,14 +8,16 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use async_io::Timer;
 use midgard_protocol::guest::{HELPER_PATH, LAUNCH_FD, Launch, Launcher};
 use midgard_protocol::session::Exec;
 
-use super::process::{self, Command, Credentials};
+use super::process::{self, Command, Credentials, Stdio};
 use super::sys::Error;
 use super::users::{self, User};
-use super::{PATH, log};
+use super::{PATH, log, rt};
 
 /// A session's command, ready to start.
 pub struct Prepared {
@@ -64,11 +66,39 @@ impl Signals {
                 ];
                 let mut command = Command::new(path, argv.map(String::from).into(), env.clone());
                 command.credentials = credentials.clone();
-                if let Err(error) = process::spawn_background(&command) {
-                    log!("{error}");
-                }
+                let unit = unit.clone();
+                rt::spawn(async move {
+                    if let Err(error) = signal_unit(&command).await {
+                        log!("sending signal {signal} to {unit}: {error}");
+                    }
+                })
+                .detach();
             }
         }
+    }
+}
+
+/// How long systemd may take to start the unit of a session that gets a signal.
+const UNIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs `systemctl kill` until it succeeds: it fails until systemd started the session's
+/// unit, and a hang-up that got lost would leave the unit running.
+async fn signal_unit(command: &Command) -> Result<(), Error> {
+    let deadline = Instant::now() + UNIT_TIMEOUT;
+    loop {
+        let null = process::dev_null()?;
+        let stdio = Stdio::Pipes {
+            stdin: null.as_raw_fd(),
+            stdout: null.as_raw_fd(),
+            stderr: null.as_raw_fd(),
+        };
+        if process::spawn(command, &stdio)?.wait().await?.0 == Some(0) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(Error::Message("the unit does not run".into()));
+        }
+        Timer::after(Duration::from_millis(50)).await;
     }
 }
 
