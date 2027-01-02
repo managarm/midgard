@@ -185,8 +185,9 @@ pub enum Launcher {
     #[default]
     Direct,
     /// As a transient service of the user's systemd instance (`systemd-run --user`),
-    /// such that it gets the environment of the user's session. The instance must run
-    /// (e.g., because the user lingers).
+    /// such that it gets the environment of the user's session. The agent opens a logind
+    /// session for it (with `runuser -l`, whose PAM configuration must include
+    /// pam_systemd), such that the instance runs at least as long as the command.
     Systemd,
     /// Through a command of the guest that opens a session for the user and runs a
     /// program as the user (e.g., `runuser -l {user} -s {helper}`). `{user}` stands for
@@ -196,9 +197,9 @@ pub enum Launcher {
     Wrapper(Vec<String>),
 }
 
-/// What the helper runs when [`Launcher::Wrapper`] runs it in the user's
-/// session. The agent passes it as one frame (see [`crate::write_message`]) in file
-/// descriptor [`LAUNCH_FD`].
+/// What the helper runs when [`Launcher::Wrapper`] (or runuser, for
+/// [`Launcher::Systemd`]) runs it in the user's session. The agent passes it as one frame
+/// (see [`crate::write_message`]) in file descriptor [`LAUNCH_FD`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Launch {
     /// The command; empty means the user's login shell.
@@ -207,6 +208,9 @@ pub struct Launch {
     pub env: Vec<(String, String)>,
     /// The working directory.
     pub cwd: String,
+    /// Whether the command runs through a POSIX login shell, whose profile sets up the
+    /// command's environment (else the helper executes it as it is).
+    pub login_shell: bool,
 }
 
 /// The file descriptor with the [`Launch`] request.

@@ -1,21 +1,23 @@
 //! How sessions run their commands as their users (see [`Launcher`]): the agent runs
-//! them itself, systemd runs them in the user's systemd instance, or a command of the
-//! guest (the wrapper) opens a session for the user and runs us in it as the helper (see
-//! [`helper`]), which runs the command.
+//! them itself, or a command of the guest (the wrapper) opens a session for the user and
+//! runs us in it as the helper (see [`helper`]), which runs the command, or has systemd run
+//! it in the user's systemd instance.
 
 use std::fs::File;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use async_io::Timer;
 use midgard_protocol::guest::{HELPER_PATH, LAUNCH_FD, Launch, Launcher};
 use midgard_protocol::session::Exec;
 
-use super::process::{self, Command, Credentials};
+use super::process::{self, Command, Credentials, Stdio};
 use super::sys::Error;
 use super::users::{self, User};
-use super::{PATH, log};
+use super::{PATH, log, rt};
 
 /// A session's command, ready to start.
 pub struct Prepared {
@@ -64,11 +66,39 @@ impl Signals {
                 ];
                 let mut command = Command::new(path, argv.map(String::from).into(), env.clone());
                 command.credentials = credentials.clone();
-                if let Err(error) = process::spawn_background(&command) {
-                    log!("{error}");
-                }
+                let unit = unit.clone();
+                rt::spawn(async move {
+                    if let Err(error) = signal_unit(&command).await {
+                        log!("sending signal {signal} to {unit}: {error}");
+                    }
+                })
+                .detach();
             }
         }
+    }
+}
+
+/// How long systemd may take to start the unit of a session that gets a signal.
+const UNIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Runs `systemctl kill` until it succeeds: it fails until systemd started the session's
+/// unit, and a hang-up that got lost would leave the unit running.
+async fn signal_unit(command: &Command) -> Result<(), Error> {
+    let deadline = Instant::now() + UNIT_TIMEOUT;
+    loop {
+        let null = process::dev_null()?;
+        let stdio = Stdio::Pipes {
+            stdin: null.as_raw_fd(),
+            stdout: null.as_raw_fd(),
+            stderr: null.as_raw_fd(),
+        };
+        if process::spawn(command, &stdio)?.wait().await?.0 == Some(0) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(Error::Message("the unit does not run".into()));
+        }
+        Timer::after(Duration::from_millis(50)).await;
     }
 }
 
@@ -158,8 +188,23 @@ fn direct(exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
 /// Numbers the systemd units of sessions.
 static NEXT_UNIT: AtomicU64 = AtomicU64::new(1);
 
+/// The wrapper of [`Launcher::Systemd`]. (`runuser -l` uses the PAM service that opens a
+/// logind session. With a command, which the helper gets as -c, it does not print what PAM
+/// modules say, e.g., the message of the day, to the command's output; unlike -c,
+/// --session-command keeps the terminal.)
+const SYSTEMD_WRAPPER: [&str; 6] = [
+    "runuser",
+    "-l",
+    "{user}",
+    "-s",
+    "{helper}",
+    "--session-command=exec",
+];
+
 /// [`Launcher::Systemd`]: `systemd-run --user` runs the command as a transient service
-/// of the user's systemd instance (with the instance's environment).
+/// of the user's systemd instance (with the instance's environment). It runs in a logind
+/// session of the user, as on a login: logind starts the instance for the session and
+/// keeps it running at least until the user's last session ends.
 fn systemd(exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
     let unit = format!(
         "midgard-session-{}.service",
@@ -168,7 +213,7 @@ fn systemd(exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
     let path =
         process::resolve("systemd-run", PATH).ok_or_else(|| command_not_found("systemd-run"))?;
     let mut argv: Vec<String> = [
-        "systemd-run",
+        path.as_str(),
         "--user",
         "--quiet",
         "--wait",
@@ -200,23 +245,53 @@ fn systemd(exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
     // systemctl and systemd-run find the user's instance through XDG_RUNTIME_DIR.
     let mut env = user_environment(exec, user);
     env.push(("XDG_RUNTIME_DIR".into(), format!("/run/user/{}", user.uid)));
-    let mut command = Command::new(path, argv, flatten(env));
-    command.credentials = credentials(user);
-    let signals = Signals::Unit {
-        unit,
-        env: command.env.clone(),
-        credentials: command.credentials.clone(),
+    let launch = Launch {
+        argv,
+        env: env.clone(),
+        cwd: "/".into(),
+        login_shell: false,
     };
+    let wrapper = SYSTEMD_WRAPPER.map(String::from);
+    let (mut command, fd3) = run_helper(&wrapper, &launch, exec, user)?;
+    // pam_systemd gives sessions without a display or a terminal a class of background
+    // sessions, for some of which logind does not start the user's instance.
+    command.env.push("XDG_SESSION_CLASS=user".into());
     Ok(Prepared {
         command,
-        signals,
-        _fd3: None,
+        signals: Signals::Unit {
+            unit,
+            env: flatten(env),
+            credentials: credentials(user),
+        },
+        _fd3: Some(fd3),
     })
 }
 
 /// [`Launcher::Wrapper`]: the wrapper runs the helper in a session of the user, which
 /// gets the command from us (see [`Launch`]).
 fn wrapped(wrapper: &[String], exec: &Exec, user: &User, cwd: &str) -> Result<Prepared, Error> {
+    let launch = Launch {
+        argv: exec.argv.clone(),
+        env: exec.env.clone(),
+        cwd: cwd.into(),
+        login_shell: true,
+    };
+    let (command, fd3) = run_helper(wrapper, &launch, exec, user)?;
+    Ok(Prepared {
+        command,
+        signals: Signals::Group,
+        _fd3: Some(fd3),
+    })
+}
+
+/// The command that runs the helper through `wrapper` (see [`Launcher::Wrapper`]), which
+/// gets `launch` in the returned file (see [`Prepared`]).
+fn run_helper(
+    wrapper: &[String],
+    launch: &Launch,
+    exec: &Exec,
+    user: &User,
+) -> Result<(Command, OwnedFd), Error> {
     let argv: Vec<String> = wrapper
         .iter()
         .map(|arg| {
@@ -228,23 +303,14 @@ fn wrapped(wrapper: &[String], exec: &Exec, user: &User, cwd: &str) -> Result<Pr
         .first()
         .ok_or_else(|| Error::Message("the wrapper is empty".into()))?;
     let path = process::resolve(program, PATH).ok_or_else(|| command_not_found(program))?;
-    let launch = Launch {
-        argv: exec.argv.clone(),
-        env: exec.env.clone(),
-        cwd: cwd.into(),
-    };
-    let fd3 = request(&launch)?;
+    let fd3 = request(launch)?;
     let mut env = vec![("PATH".to_string(), PATH.to_string())];
     if exec.tty.is_some() {
         env.push(("TERM".into(), "linux".into()));
     }
     let mut command = Command::new(path, argv, flatten(env));
     command.fd3 = Some(fd3.as_raw_fd());
-    Ok(Prepared {
-        command,
-        signals: Signals::Group,
-        _fd3: Some(fd3),
-    })
+    Ok((command, fd3))
 }
 
 /// A file with the request for the helper (a memfd, which needs no reader while we
@@ -269,9 +335,9 @@ fn request(launch: &Launch) -> Result<OwnedFd, Error> {
 }
 
 /// `midgard-helper` as the wrapper's helper (in the user's session): runs the command of
-/// the request in [`LAUNCH_FD`]. Commands run through a POSIX login shell, such that the
-/// profile (/etc/profile and ~/.profile) sets up the session's environment, as on a
-/// login; the client's variables take precedence over the profile's.
+/// the request in [`LAUNCH_FD`]. With [`Launch::login_shell`], commands run through a POSIX
+/// login shell, such that the profile (/etc/profile and ~/.profile) sets up the session's
+/// environment, as on a login; the client's variables take precedence over the profile's.
 pub fn helper() -> Result<(), String> {
     // SAFETY: The agent passes the request in this file descriptor, which we own now.
     let mut file = unsafe { File::from_raw_fd(LAUNCH_FD) };
@@ -285,6 +351,10 @@ pub fn helper() -> Result<(), String> {
     let mut command = if launch.argv.is_empty() {
         let mut command = std::process::Command::new(&shell);
         command.arg0(login_name(&shell));
+        command
+    } else if !launch.login_shell {
+        let mut command = std::process::Command::new(&launch.argv[0]);
+        command.args(&launch.argv[1..]);
         command
     } else {
         let mut command = std::process::Command::new("/bin/sh");
